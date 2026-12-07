@@ -26,13 +26,13 @@ LINE group ──webhook──▶ Cloudflare Worker ──▶ D1 (messages, disp
 - `worker/src/line.ts`: signature check with a constant-time comparison, reply API, and a small keyword check that decides whether a mention is a request or just chat.
 - `worker/src/db.ts`, `worker/schema.sql`: prepared statements only.
 - `worker/src/github.ts`: wakes the GitHub Actions workflow, because the summary is too slow to run inside the Worker.
-- `github-actions/summarize.yml`: the summarising workflow. Skips the run when nobody mentioned the bot, keeps confirmed facts instead of rewriting the note, and limits how often it pushes to the group, because LINE counts each push per recipient.
+- `github-actions/summarize.yml`: the summarising workflow. Skips the run when nobody mentioned the bot, and keeps confirmed facts instead of rewriting the note. It calls three helper scripts that are not included here (`keep_mentions_only.py`, `render_page.py`, `pick_target_groups.py`), so this repository is an excerpt, not a runnable copy.
 - `scripts/`: set secrets from a local `.env` without printing them, find a group ID, and push to several groups while telling "the bot was removed from the group" apart from a real error.
 
 ## What I learned
 
 - Summarising every message put jokes and side discussions into the note. From 15 September it only reads messages that mention the bot.
-- LINE push messages are billed per recipient, so a note update to a 10-person group costs 10 messages. The workflow keeps a debounce and a "pending notice" so updates are bundled.
+- LINE push messages are billed per recipient, so a note update to a 10-person group costs 10 messages. I first added a minimum gap between pushes and a "pending notice" to bundle updates; the final version sets the gap to 0 (`MIN_PUSH_GAP_HOURS: 0`) and simply replies once after each update, because updates only happen when someone asks.
 
 ## Setup notes
 
