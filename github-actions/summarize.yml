@@ -1,0 +1,371 @@
+# summarize.yml — 中秋企劃「整理流程」
+#
+# 這支自動化流程做的事情，白話講就是：
+# 1. 去 Cloudflare Worker 那邊，把家人群組裡「上次整理之後」的新訊息抓下來，
+#    只留下有 @小幫手 的（記事本只依家人明確交代的內容更新，不耙梳一般聊天）
+# 2. 如果沒有任何 @小幫手 的新訊息，而且這次是「每天固定時間」觸發的，就直接結束
+# 3. 有的話，交給 Claude 閱讀，把交代的內容更新進 notebook.md（企劃記事本）
+# 4. 把更新後的 notebook.md 存回 GitHub（方便追蹤歷史紀錄）
+# 5. 把 notebook.md 轉成一個手機看起來舒服的網頁
+# 6. 把這個網頁上傳回 Worker，家人打開網頁連結永遠看到最新版本
+# 7. 在被 @ 的那個群組回一句「更新好了」（不附網址，大家都知道記事本在哪）
+
+name: 整理中秋企劃對話
+
+on:
+  # 有人在群組 @機器人時，Worker 會呼叫這個
+  repository_dispatch:
+    types: [line-mention]
+  # 每天台北時間 22:00 自動跑一次（UTC 14:00，台北是 UTC+8）
+  schedule:
+    - cron: "0 14 * * *"
+  # 也允許手動在 GitHub 網頁上按按鈕觸發，方便測試
+  workflow_dispatch:
+
+jobs:
+  summarize:
+    runs-on: ubuntu-latest
+    # contents: write → 這個流程要 commit & push 更新後的 notebook.md，需要寫入權限
+    # id-token: write → anthropics/claude-code-action 用這個來驗證身分（OIDC），沒加會直接失敗
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      # 兩次推播之間至少要隔多久（小時）。2026-09-15 起設 0：只有被 @ 才會更新，
+      # 更新完就直接回一句「更新好了」給那個群組，不再每三天公告一次。
+      # 之前「安靜收資訊、每三天報一次」的欠條機制還留著（設回 72 就恢復），設 0 時不會啟動。
+      MIN_PUSH_GAP_HOURS: 0
+    steps:
+      # 1. 把 repo 內容抓下來，才能讀寫 notebook.md 等檔案
+      - name: 取得目前的專案內容
+        uses: actions/checkout@v4
+
+      # 2. 決定要抓「哪個時間點之後」的新訊息
+      #    優先讀 state/last_sync.txt 裡記錄的「上次整理到哪個時間」，
+      #    如果這個檔案不存在或是空的，就退回抓「最近 24 小時」的訊息，避免第一次執行漏掉太多資料。
+      - name: 決定這次要抓的訊息起始時間
+        id: since
+        run: |
+          if [ -s state/last_sync.txt ]; then
+            SINCE=$(cat state/last_sync.txt)
+          else
+            SINCE=$(date -u -d '24 hours ago' +"%Y-%m-%dT%H:%M:%S.000Z")
+          fi
+          echo "自 $SINCE 之後的訊息"
+          echo "since=$SINCE" >> "$GITHUB_OUTPUT"
+
+      # 3. 打 Worker 的 /internal/messages，把新訊息抓下來存成 messages.json，
+      #    然後只留下「有 @小幫手」的訊息——記事本只依明確交代的內容更新，不耙梳一般聊天
+      #    （2026-09-15 起；之前每晚整理全部對話，把太多玩笑和討論過程寫進記事本了）。
+      - name: 向 Worker 拉取新訊息（只留 @小幫手 的）
+        id: fetch
+        env:
+          BOT_MENTION_TEXT: "@今年好秋小幫手"
+        run: |
+          URL="${{ secrets.WORKER_BASE_URL }}/internal/messages?since=${{ steps.since.outputs.since }}&secret=${{ secrets.INTERNAL_SECRET }}"
+          curl -sS -f "$URL" -o messages.json
+
+          python3 scripts/keep_mentions_only.py messages.json
+
+          COUNT=$(python3 -c "import json; print(len(json.load(open('messages.json')).get('messages', [])))")
+          echo "有 @小幫手 的新訊息：$COUNT 則"
+          echo "message_count=$COUNT" >> "$GITHUB_OUTPUT"
+
+      # 4. 判斷要不要提早結束：
+      #    如果「沒有新訊息」而且「這次不是有人 @機器人觸發的」（也就是純粹的每天定時檢查），
+      #    就不需要整理，直接跳過後面所有步驟，節省資源、也不會發空白推播。
+      #    如果是有人 @機器人觸發的，即使當下 messages.json 剛好是空的，也照樣跑一次整理
+      #    （至少會回應「有人呼叫了但目前沒有新內容」的狀況，行為比較直覺）。
+      - name: 判斷是否需要跳過整理
+        id: gate
+        run: |
+          IS_SCHEDULE="${{ github.event_name == 'schedule' }}"
+          COUNT="${{ steps.fetch.outputs.message_count }}"
+
+          if [ -s state/pending_notice.txt ]; then PENDING=1; else PENDING=0; fi
+          echo "pending=$PENDING" >> "$GITHUB_OUTPUT"
+
+          if [ "$COUNT" = "0" ]; then
+            echo "has_messages=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_messages=true" >> "$GITHUB_OUTPUT"
+          fi
+
+          # `state/pending_notice.txt` 是「有更新但因為防抖沒發通知」留下的欠條。
+          # 定時執行時就算沒有任何新訊息，只要有欠條就要跑完把通知補發出去——
+          # 不然被防抖擋掉的那次更新就永遠沒人知道了。
+          if [ "$IS_SCHEDULE" = "true" ] && [ "$COUNT" = "0" ] && [ "$PENDING" = "0" ]; then
+            echo "沒有新對話、也沒有欠著沒發的通知，直接結束"
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run=true（新訊息 $COUNT 則，欠通知 $PENDING）"
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # 5. 呼叫 Claude，請它閱讀新訊息並更新 notebook.md
+      #    這一步用 anthropics/claude-code-action。注意：這裡的 prompt 是 YAML 的
+      #    `with:` 參數，不是 shell 指令，所以不能用 `$(cat messages.json)` 這種寫法
+      #    把檔案內容塞進來（YAML 不會做指令替換，只會照字面送出這串文字）。
+      #    正確做法是請 Claude 自己去讀取 checkout 出來的 messages.json（claude-code-action
+      #    本身就在這個 repo 目錄下執行，有檔案讀取能力），這樣也不用擔心訊息內容
+      #    太長或含特殊字元（換行、引號）把 YAML 格式弄壞。
+      - name: 用 Claude 整理對話、更新企劃記事本
+        if: steps.gate.outputs.should_run == 'true' && steps.gate.outputs.has_messages == 'true'
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # 這個 action 預設不開放讀寫檔案的權限（連 Bash 都要另外允許），
+          # 明確允許 Read/Edit/Write 這三個工具，Claude 才有辦法真的讀訊息、改記事本。
+          claude_args: |
+            --allowedTools "Read,Edit,Write"
+          # 這個 action 預設會把詳細執行過程藏起來（官方說是為了安全），
+          # 開著它以後出問題時可以直接到 GitHub Actions 頁面看完整 log，不用另外除錯。
+          show_full_output: true
+          prompt: |
+            這是我們家中秋節企劃的 LINE 家庭群組裡「明確 @小幫手」的訊息（一般聊天已經
+            過濾掉了，每一則都是家人直接交代要更新的內容）。
+
+            請先讀取專案根目錄的 messages.json（JSON 格式，是一個訊息陣列，每則訊息包含
+            display_name 發話者、text 內容、created_at 時間、group_id 來源群組），再讀取
+            專案根目錄的 notebook.md（中秋企劃記事本）。
+
+            訊息可能來自不只一個群組（籌備小組的小群組，以及有長輩在的家族大群組），
+            但都是同一場中秋活動，一律整理進同一本 notebook.md，不需要分群組記錄。
+
+            ## 更新 notebook.md
+
+            - 只依照訊息裡明確交代的內容更新（新增、修改、刪除），不要自行推論或補充
+            - notebook.md 已經有既有內容，請「保留」原本已經確定的資訊，不要無故整篇重寫
+            - 維持現有章節（## 時間地點、## 交通、## 分工、## 菜單／採買清單），不要新增
+              「待決事項」之類的章節——決議都在群組裡完成，記事本只記結果
+            - 如果新資訊跟舊內容衝突或更新了（例如時間改了、誰負責的事情換人了），
+              用新的取代舊的，只留「目前最新共識」，不要留矛盾的兩個版本
+            - 如果訊息裡沒有任何值得記錄的新企劃資訊（純誇獎、打招呼），notebook.md 完全不用動
+            - 避免重複記錄同樣的事情
+            - 全部用繁體中文書寫
+
+            ## 寫法（很重要：家人看的網頁會把每一行拆成一顆顆標籤）
+
+            - **只列項目，不寫討論過程**：誰帶什麼、什麼時候、在哪裡，一行講完。
+              不要把「原本說不用買、後來改變主意」「大家說值得」這類討論脈絡、理由、玩笑寫進去
+            - 格式固定用「人名：項目、項目、項目」或「欄位名：內容」，項目之間用頓號「、」隔開
+            - 項目本身盡量短（例如「福州魚丸（兩包）」）；必要的補充放在該項目後面的全形括號裡，
+              括號內不要再用頓號或逗號
+            - 真的需要一句附註時，另起一行、整行用全形括號包住（例如「（其他人時間還沒回報）」），
+              網頁會把它淡化成註解，不會跟項目混在一起
+
+            ## 寫一句回報訊息（只在 notebook.md 有實際更新時才需要做這件事）
+
+            如果你剛剛真的更新了 notebook.md，另外新增一個 push_message.txt 檔案，
+            寫 1 到 2 句話，會被直接發到家庭 LINE 群組當作「更新好了」的回覆。
+            不用附網址，大家都知道記事本在哪裡。
+
+            人設：你是這個家庭的小幫手，個性像一個剛升上國中、很懂事又樂於幫忙的孩子——
+            有禮貌、態度積極、講話自然帶點少年活力，不要死板公式化或像制式通知，但也
+            不要太浮誇孩子氣。內容要具體提一兩個這次真正更新到的重點（例如喬定的時間、
+            新增的地點、誰要帶什麼），不要只講「記事本更新了」這種空話。可以用最多一個
+            表情符號，不要每句都加。
+
+            ## 檔案範圍
+
+            只能修改 notebook.md，需要時新增 push_message.txt。不要動其他任何檔案。
+
+      # 6. 看看 Claude 到底有沒有真的動 notebook.md。
+      #    「有沒有 commit」跟「notebook.md 內容有沒有真的變」是兩件事：last_sync.txt
+      #    每次執行一定會變（時間戳記），但 notebook.md 不一定——Claude 讀完訊息覺得
+      #    沒什麼好記的（純聊天）時就不會動它。後面轉網頁、上傳、發通知都看這個值。
+      #    這一步只做判斷不 commit，真正的 commit 留到最後一步一次做完。
+      - name: 檢查記事本有沒有更新
+        if: steps.gate.outputs.should_run == 'true'
+        id: diff
+        run: |
+          if git diff --quiet -- notebook.md; then
+            echo "notebook.md 內容沒有實質變化"
+            echo "notebook_changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "notebook.md 有更新"
+            echo "notebook_changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # 7. 決定這次要不要真的發 LINE 通知。
+      #
+      #    2026-09-15 起：只有被 @ 才會更新，更新完就直接回一句給那個群組。
+      #    MIN_PUSH_GAP_HOURS 設 0，下面的「間隔／欠條」機制實際上不會啟動；
+      #    之前「安靜收資訊、每三天報一次」的邏輯保留著，設回 72 就恢復。
+      #
+      #    額度提醒：LINE 的推播是按「收到的人數」算的，不是按則數。
+      #    發一則到 13 人的家族大群組就扣掉 13 則，5 人的籌備小群組扣 5 則，
+      #    免費方案 200 則／月。
+      #
+      #    規則：
+      #    - 沒有新東西可講（記事本沒變、也沒欠通知）→ 不發
+      #    - 距離上次成功推播還不到 MIN_PUSH_GAP_HOURS → 不發，改成留一張欠條
+      #      （state/pending_notice.txt），下次到期時一起講
+      #    - 其他情況 → 發
+      #
+      #    定時彙整**沒有**豁免權，一樣要等間隔到期——不然每天的排程就會天天推播，
+      #    間隔設定形同虛設。
+      #
+      #    讀不出上次推播時間時一律當作「可以發」——寧可多發一則，也不要因為
+      #    一個壞掉的時間戳記讓大家的更新永遠沒人通知。
+      - name: 判斷這次要不要發通知
+        if: steps.gate.outputs.should_run == 'true'
+        id: pushgate
+        run: |
+          CHANGED="${{ steps.diff.outputs.notebook_changed }}"
+          PENDING="${{ steps.gate.outputs.pending }}"
+          GAP_LIMIT=$(( ${MIN_PUSH_GAP_HOURS:-72} * 3600 ))
+
+          if [ "$CHANGED" != "true" ] && [ "$PENDING" != "1" ]; then
+            echo "沒有新東西可以講，不發通知"
+            echo "should_push=false" >> "$GITHUB_OUTPUT"
+          elif [ -s state/last_push.txt ]; then
+            LAST_TS=$(date -u -d "$(cat state/last_push.txt)" +%s 2>/dev/null || echo 0)
+            NOW_TS=$(date -u +%s)
+            GAP=$(( NOW_TS - LAST_TS ))
+            if [ "$LAST_TS" -gt 0 ] && [ "$GAP" -lt "$GAP_LIMIT" ]; then
+              echo "距離上次推播 $(( GAP / 3600 )) 小時，還不到 ${MIN_PUSH_GAP_HOURS:-72} 小時，先不發，留欠條"
+              echo "should_push=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "距離上次推播 $(( GAP / 3600 )) 小時，可以發了"
+              echo "should_push=true" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "還沒發過任何通知，這是第一次"
+            echo "should_push=true" >> "$GITHUB_OUTPUT"
+          fi
+      # 8. 把 notebook.md 轉成手機看起來舒服的靜態網頁。
+      #    只有內容真的變了才需要重做；被防抖擋掉通知的那次，網頁其實早就更新過了。
+      - name: 設定 Python 環境
+        if: steps.diff.outputs.notebook_changed == 'true' || steps.pushgate.outputs.should_push == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安裝 Python 套件
+        if: steps.diff.outputs.notebook_changed == 'true' || steps.pushgate.outputs.should_push == 'true'
+        run: pip install -r requirements.txt
+
+      - name: 把記事本轉成網頁
+        if: steps.diff.outputs.notebook_changed == 'true'
+        run: python3 scripts/render_page.py notebook.md page.html
+
+      # 9. 把網頁上傳到 Worker，家人打開連結永遠看到最新版本
+      - name: 上傳最新網頁到 Worker
+        if: steps.diff.outputs.notebook_changed == 'true'
+        run: |
+          curl -sS -f -X PUT \
+            "${{ secrets.WORKER_BASE_URL }}/internal/page?secret=${{ secrets.INTERNAL_SECRET }}" \
+            -H "Content-Type: text/html; charset=utf-8" \
+            --data-binary @page.html
+
+      # 10. 決定要通知哪些群組。
+      #    機器人可能同時待在好幾個群組，大家共用同一份記事本，但通知只發給
+      #    「這次被哪個群組 @ 觸發」＋「這一輪有新訊息的群組」，沒說話的群組不打擾。
+      #    每天定時執行時沒有觸發群組，就只看訊息來源。算不出來時交給 push_line.py
+      #    退回預設的 LINE_GROUP_ID（補發欠條的情況就是走這條退路）。
+      - name: 決定要通知哪些群組
+        if: steps.gate.outputs.should_run == 'true' && (steps.diff.outputs.notebook_changed == 'true' || steps.gate.outputs.pending == '1')
+        id: targets
+        env:
+          TRIGGER_GROUP_ID: ${{ github.event.client_payload.groupId }}
+        run: |
+          TARGETS=$(python3 scripts/pick_target_groups.py messages.json)
+          COUNT=$(printf '%s' "$TARGETS" | tr ',' '\n' | grep -c . || true)
+          echo "這一輪要通知 $COUNT 個群組"
+          echo "group_ids=$TARGETS" >> "$GITHUB_OUTPUT"
+
+      # 11. 發送通知，並且把「上次推播時間」記下來、把欠條撕掉。
+      #     訊息內容的優先序：
+      #       ① 這一輪 Claude 寫的 push_message.txt（最新、最具體）
+      #       ② 上次被防抖擋掉時留下的 state/pending_message.txt（欠條上的內容）
+      #       ③ 都沒有的話退回一句通用文字，確保這步不會因為少一個檔案就失敗
+      - name: 發送 LINE 群組通知
+        if: steps.pushgate.outputs.should_push == 'true'
+        env:
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_GROUP_ID: ${{ secrets.LINE_GROUP_ID }}
+          LINE_TARGET_GROUP_IDS: ${{ steps.targets.outputs.group_ids }}
+        run: |
+          if [ -s push_message.txt ]; then
+            SUMMARY=$(cat push_message.txt)
+          elif [ -s state/pending_message.txt ]; then
+            SUMMARY=$(cat state/pending_message.txt)
+          else
+            SUMMARY="🌕 中秋企劃記事本更新囉！"
+          fi
+
+          # 欠條上如果記著「還欠某幾個群組一則通知」，這次要一起補給他們。
+          # 不併的話會漏掉：例如早上是 A 群觸發被擋下來，晚上排程只看到 B 群有新訊息，
+          # 補發就只發給 B，A 群永遠等不到。
+          if [ -s state/pending_groups.txt ]; then
+            LINE_TARGET_GROUP_IDS="${LINE_TARGET_GROUP_IDS},$(cat state/pending_groups.txt)"
+            export LINE_TARGET_GROUP_IDS
+            echo "併入欠條上欠的群組（push_line.py 會自己去重複）"
+          fi
+          # 不附網址（2026-09-15 起）：大家都知道記事本在哪裡，不用每次再貼一次
+          python3 scripts/push_line.py "$SUMMARY"
+
+          # 真的發出去了才記錄時間、撕掉欠條
+          date -u +"%Y-%m-%dT%H:%M:%S.000Z" > state/last_push.txt
+          : > state/pending_notice.txt
+          : > state/pending_message.txt
+          : > state/pending_groups.txt
+          echo "已推播，並更新 state/last_push.txt"
+
+      # 12. 被防抖擋下來的話，留一張欠條，讓傍晚的排程知道「還有事情沒跟大家講」。
+      #     欠條上順便抄一份這次的通知內容，之後補發時就不會只剩一句空話。
+      - name: 記下這次欠著沒發的通知
+        if: steps.gate.outputs.should_run == 'true' && steps.pushgate.outputs.should_push == 'false' && steps.diff.outputs.notebook_changed == 'true'
+        run: |
+          echo "1" > state/pending_notice.txt
+          if [ -s push_message.txt ]; then
+            cp push_message.txt state/pending_message.txt
+          fi
+          # 記下這次本來要通知誰，補發時才不會漏掉群組
+          printf '%s' "${{ steps.targets.outputs.group_ids }}" > state/pending_groups.txt
+          echo "已留下欠條，晚上的定時彙整會把這次的更新一起講"
+
+      # 13. 最後一次把所有變動存回 GitHub：記事本本身、同步時間、推播狀態。
+      #     放在最後才做，是為了讓 state/ 裡的檔案反映「這一輪真正發生了什麼」——
+      #     推播成功才會有新的 last_push、被擋下來才會有欠條。
+      - name: 提交記事本與狀態檔
+        # 刻意不用 always()：如果前面的步驟失敗了（例如 Claude 那步掛掉），
+        # 這步就不該執行——因為它會把 state/last_sync.txt 往前推，
+        # 等於宣告「這批訊息處理過了」。那批訊息會就此消失，下次不會再撿。
+        # 失敗就讓 job 停在這裡，下一輪會重新抓同一批訊息重做一次。
+        if: steps.gate.outputs.should_run == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config user.name "line-mooncake-bot"
+          git config user.email "actions@users.noreply.github.com"
+
+          # 前面的 claude-code-action 會用它自己的 OIDC 身分動過 git 認證設定，
+          # 導致 checkout 原本設好的推送憑證失效。這裡明確重新指定用這個 workflow
+          # 自己的 GITHUB_TOKEN 當作推送憑證，不依賴前面步驟留下的狀態。
+          git remote set-url origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${{ github.repository }}.git"
+
+          # 記下「現在」當作下次抓訊息的起點
+          date -u +"%Y-%m-%dT%H:%M:%S.000Z" > state/last_sync.txt
+
+          git add notebook.md state/
+
+          if git diff --cached --quiet; then
+            echo "完全沒有變化，不需要 commit"
+            exit 0
+          fi
+
+          git commit -m "自動整理：更新中秋企劃記事本"
+          # 萬一家人幾乎同時發了兩則 @機器人 的訊息，可能會有兩次整理流程前後腳
+          # 想推回同一個 repo，導致後推的那個因為版本落後被拒絕。失敗時重新拉一次
+          # 最新版本、rebase 上去再推一次，最多重試 3 次。
+          for i in 1 2 3; do
+            if git push; then
+              exit 0
+            fi
+            echo "推送失敗，可能有其他執行中的流程同時在推送，拉取最新版本後重試（第 $i 次）"
+            git pull --rebase
+          done
+          echo "重試 3 次仍推不上去"
+          exit 1

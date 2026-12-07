@@ -1,0 +1,35 @@
+# wrangler.toml — Cloudflare Worker 部署設定檔
+#
+# 這個檔案只放「設定」，不放密鑰本身。
+# 密鑰（LINE token、GitHub token 等）要用以下指令個別設定，
+# 設定後的值會加密存在 Cloudflare，不會出現在這個檔案或程式碼裡：
+#   wrangler secret put LINE_CHANNEL_SECRET
+#   wrangler secret put LINE_CHANNEL_ACCESS_TOKEN
+#   wrangler secret put INTERNAL_SECRET
+#   wrangler secret put NOTE_SECRET_PATH
+#   wrangler secret put GITHUB_DISPATCH_TOKEN
+#   wrangler secret put GITHUB_OWNER
+#   wrangler secret put GITHUB_REPO
+
+name = "line-congee-party-bot"
+main = "src/index.ts"
+compatibility_date = "2024-09-01"
+
+# D1 資料庫 binding。
+# 部署前要先建立資料庫：wrangler d1 create line-congee-party-bot-db
+# 建立後把它給的 database_id 貼到下面。
+[[d1_databases]]
+binding = "DB"
+database_name = "line-congee-party-bot-db"
+database_id = "<建立 D1 資料庫後，把它給的 database_id 貼在這裡>"
+
+# 下面這些是環境變數「名稱」的說明，實際的值一律用 `wrangler secret put` 設定，
+# 不要寫在這個檔案裡（這個檔案會進 git，寫密鑰進去等於公開密鑰）。
+#
+# LINE_CHANNEL_SECRET       — LINE Developers 後台的 Channel secret，驗證 webhook 簽章用
+# LINE_CHANNEL_ACCESS_TOKEN — LINE Developers 後台的 Channel access token，呼叫 reply/push API 用
+# INTERNAL_SECRET           — 自己取一個高強度亂數字串，GitHub Actions 呼叫 /internal/* 路由時要帶這個密碼
+# NOTE_SECRET_PATH          — 自己取一個高強度亂數字串，作為報名表網頁 /note/<這個字串> 的路徑
+# GITHUB_DISPATCH_TOKEN     — GitHub Personal Access Token，需要觸發這個 repo Actions 的權限
+# GITHUB_OWNER              — GitHub 帳號名稱（repo 屬於誰）
+# GITHUB_REPO               — GitHub repo 名稱
